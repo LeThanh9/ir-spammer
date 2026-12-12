@@ -6,7 +6,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.ConsumerIrManager
 import android.os.Bundle
-import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
@@ -25,14 +24,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var counterText: TextView
     private lateinit var currentCodeText: TextView
     private lateinit var delayLabel: TextView
+    private lateinit var spinner: Spinner
     private lateinit var btnCategory: Button
     private lateinit var btnAll: Button
     private lateinit var btnStop: Button
 
-    private fun nec(addr: Int, cmd: Int): IntArray {
+    private var categories: Map<String, List<IrCode>> = emptyMap()
+    private var catNames: List<String> = emptyList()
+
+    private fun parseHexBytes(hex: String): IntArray =
+        hex.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.mapNotNull {
+            it.toIntOrNull(16)
+        }.toIntArray()
+
+    private fun nec(addr: Int, cmd: Int, ext: Boolean = false): IntArray {
         val list = mutableListOf(9000, 4500)
-        val bits = (addr and 0xFF) or ((addr.inv() and 0xFF) shl 8) or
-            ((cmd and 0xFF) shl 16) or ((cmd.inv() and 0xFF) shl 24)
+        val a0 = addr and 0xFF
+        val a1 = if (ext) (addr ushr 8) and 0xFF else a0.inv() and 0xFF
+        val c0 = cmd and 0xFF
+        val c1 = c0.inv() and 0xFF
+        val bits = a0 or (a1 shl 8) or (c0 shl 16) or (c1 shl 24)
         for (i in 0 until 32) {
             list.add(560)
             list.add(if (((bits ushr i) and 1) == 1) 1690 else 560)
@@ -41,10 +52,11 @@ class MainActivity : AppCompatActivity() {
         return list.toIntArray()
     }
 
-    private fun samsung(addr: Int, cmd: Int): IntArray {
+    private fun samsung32(addr: Int, cmd: Int): IntArray {
         val list = mutableListOf(4500, 4500)
-        val bits = (addr and 0xFF) or ((addr and 0xFF) shl 8) or
-            ((cmd and 0xFF) shl 16) or ((cmd.inv() and 0xFF) shl 24)
+        val a0 = addr and 0xFF
+        val c0 = cmd and 0xFF
+        val bits = a0 or (a0 shl 8) or (c0 shl 16) or ((c0.inv() and 0xFF) shl 24)
         for (i in 0 until 32) {
             list.add(560)
             list.add(if (((bits ushr i) and 1) == 1) 1690 else 560)
@@ -53,36 +65,72 @@ class MainActivity : AppCompatActivity() {
         return list.toIntArray()
     }
 
-    private fun sony(cmd: Int, addr: Int = 1): IntArray {
+    private fun sony(cmd: Int, addr: Int, bitsCount: Int = 12): IntArray {
         val list = mutableListOf(2400, 600)
-        val bits = (cmd and 0x7F) or ((addr and 0x1F) shl 7)
-        for (i in 0 until 12) {
+        val bits = (cmd and 0x7F) or ((addr and 0xFF) shl 7)
+        for (i in 0 until bitsCount) {
             list.add(if (((bits ushr i) and 1) == 1) 1200 else 600)
             list.add(600)
         }
         return list.toIntArray()
     }
 
-    private val categories: Map<String, List<IrCode>> by lazy {
-        mapOf(
-            "TV (Samsung / LG / Sony / Xiaomi)" to listOf(
-                IrCode("Samsung Power", 38000, samsung(0x07, 0x02)),
-                IrCode("LG Power", 38000, nec(0x04, 0x08)),
-                IrCode("Sony Power", 40000, sony(0x15, 0x01)),
-                IrCode("Xiaomi / TCL / Hisense", 38000, nec(0x00, 0x0C)),
-                IrCode("Toshiba / Sharp", 38000, nec(0x40, 0x12))
-            ),
-            "Điều hòa (AC)" to listOf(
-                IrCode("Midea / Gree Power", 38000, nec(0xB2, 0x7B)),
-                IrCode("Panasonic / Daikin", 38000, nec(0x40, 0x04)),
-                IrCode("LG AC Power", 38000, nec(0x88, 0x00))
-            ),
-            "Quạt / Loa / Máy chiếu" to listOf(
-                IrCode("Quạt NEC", 38000, nec(0x00, 0x01)),
-                IrCode("Loa / Soundbar", 38000, nec(0x00, 0x0A)),
-                IrCode("Máy chiếu Epson / BenQ", 38000, nec(0x83, 0x90))
-            )
-        )
+    private fun encodeParsed(proto: String, addrHex: String, cmdHex: String): Pair<Int, IntArray>? {
+        val a = parseHexBytes(addrHex)
+        val c = parseHexBytes(cmdHex)
+        if (a.isEmpty() || c.isEmpty()) return null
+        val addr = a[0] or ((a.getOrElse(1) { 0 }) shl 8)
+        val cmd = c[0]
+        return when {
+            proto.equals("Samsung32", true) -> 38000 to samsung32(addr, cmd)
+            proto.startsWith("SIRC", true) -> {
+                val bits = if (proto.contains("15")) 15 else if (proto.contains("20")) 20 else 12
+                40000 to sony(cmd, addr, bits)
+            }
+            proto.equals("NECext", true) -> 38000 to nec(addr, cmd, ext = true)
+            else -> 38000 to nec(addr, cmd, ext = false)
+        }
+    }
+
+    private fun loadIrDb() {
+        thread(name = "IrDbLoader") {
+            val map = linkedMapOf<String, MutableList<IrCode>>()
+            runCatching {
+                assets.open("irdb_power.txt").bufferedReader().useLines { lines ->
+                    lines.forEach { line ->
+                        val p = line.split('|')
+                        if (p.size < 6) return@forEach
+                        val cat = p[0]
+                        val dev = p[1].substringAfterLast('/')
+                        val btn = p[2]
+                        val type = p[3]
+                        val code: IrCode? = if (type == "raw") {
+                            val freq = p[4].toIntOrNull() ?: 38000
+                            val pat = p[5].trim().split(Regex("\\s+")).mapNotNull { it.toIntOrNull() }.filter { it > 0 }.toIntArray()
+                            if (pat.isNotEmpty() && freq > 0) IrCode("$dev ($btn)", freq, pat) else null
+                        } else if (type == "parsed" && p.size >= 7) {
+                            encodeParsed(p[4], p[5], p[6])?.let { (freq, pat) ->
+                                IrCode("$dev ($btn)", freq, pat)
+                            }
+                        } else null
+                        if (code != null) {
+                            map.getOrPut(cat) { mutableListOf() }.add(code)
+                        }
+                    }
+                }
+            }
+            val sorted = map.entries.sortedByDescending { it.value.size }.associate { it.key to it.value }
+            val names = sorted.entries.map { "${it.key} (${it.value.size})" }
+            runOnUiThread {
+                categories = sorted
+                catNames = sorted.keys.toList()
+                spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, names)
+                val total = sorted.values.sumOf { it.size }
+                currentCodeText.text = "Đã nạp $total mã từ Flipper-IRDB (${sorted.size} danh mục)"
+                btnCategory.isEnabled = total > 0
+                btnAll.isEnabled = total > 0
+            }
+        }
     }
 
     private fun cardBg(colorHex: String, radiusDp: Float = 16f): GradientDrawable {
@@ -135,7 +183,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Điều khiển hồng ngoại an toàn • Chống quá tải"
+            text = "Flipper-IRDB • Chống quá tải phần cứng"
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 13f
             setPadding(0, (4 * d).toInt(), 0, (20 * d).toInt())
@@ -167,7 +215,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         currentCodeText = TextView(this).apply {
-            text = "Chưa chạy"
+            text = "Đang nạp kho mã Flipper-IRDB..."
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 14f
         }
@@ -186,9 +234,7 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = (18 * d).toInt() }
         }
 
-        val catNames = categories.keys.toList()
-        val spinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, catNames)
+        spinner = Spinner(this).apply {
             background = cardBg("#334155", 12f)
             setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
             layoutParams = LinearLayout.LayoutParams(
@@ -204,8 +250,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val seekBar = SeekBar(this).apply {
-            max = 9 // 100ms .. 1000ms
-            progress = 1 // 200ms
+            max = 9
+            progress = 1
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     delayMs = ((p + 1) * 100).toLong()
@@ -225,13 +271,18 @@ class MainActivity : AppCompatActivity() {
         controlCard.addView(seekBar)
 
         btnCategory = styledButton("Spam theo danh mục", "#0284C7").apply {
+            isEnabled = false
             setOnClickListener {
-                val selected = catNames[spinner.selectedItemPosition]
-                startSpam(categories[selected].orEmpty(), selected)
+                val idx = spinner.selectedItemPosition
+                if (idx in catNames.indices) {
+                    val key = catNames[idx]
+                    startSpam(categories[key].orEmpty(), key)
+                }
             }
         }
 
         btnAll = styledButton("Spam hết tất cả", "#7C3AED").apply {
+            isEnabled = false
             setOnClickListener {
                 startSpam(categories.values.flatten(), "Tất cả")
             }
@@ -253,6 +304,7 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(container)
         setContentView(root)
+        loadIrDb()
     }
 
     private fun setRunningUi(active: Boolean) {
@@ -294,9 +346,7 @@ class MainActivity : AppCompatActivity() {
             } catch (e: InterruptedException) {
                 // Normal stop
             } catch (e: Exception) {
-                runOnUiThread {
-                    stopSpam("Lỗi phần cứng IR: ${e.message}")
-                }
+                runOnUiThread { stopSpam("Lỗi phần cứng IR: ${e.message}") }
             }
         }
     }
